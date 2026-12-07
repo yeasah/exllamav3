@@ -2938,6 +2938,8 @@ class VllmBackend:
         self.device = device
 
         from vllm import LLM
+        from vllm.lora.request import LoRARequest
+
         # Read every key through _Options, so open_backend does not report the whole pass-through
         # set as "ignored options" (a dict() copy bypasses its tracking)
         llm_kwargs = {k: options[k] for k in options}
@@ -2947,6 +2949,10 @@ class VllmBackend:
         # differ per model entry rather than per process -- otherwise the two runs
         # cannot share a reference pass, which is the whole point of running them
         # in one project. Restored afterwards so entries stay independent.
+        self.req_kwargs = {}
+        lora = llm_kwargs.pop("lora", None)
+        if lora:
+            self.req_kwargs |= { "lora_request": LoRARequest("lora", 1, lora) }
         env = llm_kwargs.pop("env", None) or {}
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update({k: str(v) for k, v in env.items()})
@@ -2985,10 +2991,10 @@ class VllmBackend:
             cfg_v = _read_config(source)
             cfg_v = cfg_v.get("text_config") or cfg_v
             vocab = cfg_v.get("vocab_size") or 262144
-            reserve = 2.5 * max_len * vocab * 4 + 2.0 * 1024 ** 3
+            reserve = 1.5 * max_len * vocab * 4
             util = max(0.30, min(0.85, (free - reserve) / total))
             print(f" -- vllm: gpu_memory_utilization {util:.2f} "
-                  f"({free / 1024 ** 3:.1f} of {total / 1024 ** 3:.1f} GiB free)")
+                  f"({free / 1024 ** 3:.1f} of {total / 1024 ** 3:.1f} GiB free, logit reserve {reserve / 1024 ** 3:.1f} GiB for max_len={max_len} vocab={vocab})")
             llm_kwargs["gpu_memory_utilization"] = util
         llm_kwargs.setdefault("enforce_eager", True)
         llm_kwargs.setdefault("max_num_seqs", 1)
@@ -3040,7 +3046,7 @@ class VllmBackend:
         try:
             with pb:
                 self.llm.generate(prompts=[ids[r].tolist() for r in range(rows)],
-                                   sampling_params=sp, use_tqdm=False)
+                                   sampling_params=sp, use_tqdm=False, **self.req_kwargs)
         finally:
             _VLLM_RUN_CTX.clear()
             _VLLM_PROMPT_PARTS.clear()
