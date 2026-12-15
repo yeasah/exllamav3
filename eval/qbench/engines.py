@@ -911,7 +911,7 @@ class TransformersBackend:
             "streaming": self.streaming,
             "trust_remote_code": trust_remote_code(options, source),
             # Requested vs what transformers actually installed on the model config
-            "attn_implementation": f"{options.get('attn_implementation', 'eager' if self.streaming and getattr(self.model.config, 'auto_map', None) else 'default')}"
+            "attn_implementation": f"{options.get('attn_implementation', 'eager' if self.streaming and trust_remote_code(options, source) and getattr(self.model.config, 'auto_map', None) else 'default')}"
                                    f" (model: {getattr(self.model.config, '_attn_implementation', '?')})",
         }
         if self.streaming:
@@ -2102,6 +2102,7 @@ class TransformersBackend:
     def _stream_groups(self, ids: torch.Tensor, ranges: list = None):
         """Row index groups whose total length fits the streaming token budget."""
         lens = [r[1] for r in ranges] if ranges is not None else [ids.shape[1]] * ids.shape[0]
+        self._check_eager_rows(max(lens))
         budget = self.stream_tokens
         if budget is None:
             cfg = self.model.config
@@ -2143,6 +2144,27 @@ class TransformersBackend:
         if cur:
             groups.append(cur)
         return groups
+
+    def _check_eager_rows(self, max_len: int):
+        """Refuse up front a slice whose longest row eager attention cannot score: the active row's
+        per-head L x L scores, bf16 plus the fp32 softmax and its cast back, are a transient no
+        grouping can shrink. LFM3's swe rows (~16k tokens) needed ~34 GiB of a 16 GiB card and
+        OOMed mid-pass (2026-12-15)."""
+        if getattr(self.model.config, "_attn_implementation", None) != "eager":
+            return
+        cfg = self.model.config
+        tcfg = cfg if getattr(cfg, "hidden_size", None) else cfg.get_text_config()
+        layers = getattr(tcfg, "per_layer_config", None)
+        heads = max((getattr(lc, "num_attention_heads", None) or 0) for lc in layers) if layers else 0
+        heads = heads or tcfg.num_attention_heads
+        need = heads * max_len * max_len * (2 * torch.finfo(self.dtype).bits // 8 + 4)
+        free = torch.cuda.mem_get_info(self.device)[0]
+        if need > free:
+            raise RuntimeError(
+                f"Eager attention on a {max_len}-token row needs {need / 2**30:.1f} GiB for its attention scores "
+                f"alone, with {free / 2**30:.1f} GiB free. Eager is the default for remote code; if the model's code "
+                f"builds its own causal mask, set `attn_implementation: sdpa` in the spec's options (quant.py: "
+                f"--remote-code-attn sdpa)")
 
     @staticmethod
     def _sliding_attention(tcfg) -> bool:
