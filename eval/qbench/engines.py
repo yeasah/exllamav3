@@ -18,6 +18,7 @@ apples-to-apples comparison:
 """
 
 import os
+import sys
 
 import torch
 
@@ -2507,7 +2508,9 @@ def _install_vllm_prompt_logprob_hook():
         proc = orig_from_new_request(cls, tokenizer, request)
         # EngineCoreRequest.request_id is a "{parent}-{suffix}" child id; callers only
         # ever see the parent id (RequestOutput.request_id), which is what run() keys on.
-        proc._qbench_req_id = request.request_id.split("-")[0]
+        # Kept beside the processor, not on it: vLLM's internal dataclasses are slotted
+        # (slots=True since vllm#67297), and a slotted one takes no new attribute or weakref
+        _VLLM_PROC_RID[id(proc)] = request.request_id.split("-")[0]
         return proc
 
     def patched_topk_scores(logits, num_logprobs, *args, **kwargs):
@@ -2520,7 +2523,7 @@ def _install_vllm_prompt_logprob_hook():
         return orig_topk_scores(logits, num_logprobs, *args, **kwargs)
 
     def patched_update_prompt(self, prompt_logprobs_tensors):
-        rid = getattr(self, "_qbench_req_id", None)
+        rid = _VLLM_PROC_RID.get(id(self))
         rows = _VLLM_RUN_CTX.get("rows")
         if rows is not None and rid in rows:
             dense = torch.cat(_VLLM_RAW_CHUNKS, dim=0) if _VLLM_RAW_CHUNKS else \
@@ -2537,15 +2540,17 @@ def _install_vllm_prompt_logprob_hook():
 
     def patched_update_sample(self, logprobs_lists):
         result = orig_update_sample(self, logprobs_lists)
-        rid = getattr(self, "_qbench_req_id", None)
+        rid = _VLLM_PROC_RID.get(id(self))
         rows = _VLLM_RUN_CTX.get("rows")
         if rows is not None and rid in rows:
             vocab = _VLLM_RUN_CTX["vocab"]
             last = torch.full((1, vocab), float("-inf"))
-            gen_lp = self.logprobs[-1] if self.logprobs else {}
-            for tok_id, lp in (gen_lp or {}).items():
+            # From the step's own rows, not self.logprobs: vLLM keeps those in its own
+            # container (vllm#60542), and the last step's arrays are what it was filled from
+            token_ids, logprobs = logprobs_lists[0], logprobs_lists[1]
+            for tok_id, lp in zip(token_ids[-1].tolist(), logprobs[-1].tolist()):
                 if tok_id < vocab:
-                    last[0, tok_id] = lp.logprob
+                    last[0, tok_id] = lp
             if rid in _VLLM_PROMPT_PARTS:
                 _finish_row(rid, _VLLM_PROMPT_PARTS.pop(rid), last)
             else:
@@ -2573,6 +2578,7 @@ def _install_vllm_prompt_logprob_hook():
 # instance; only one run() is ever active at a time (qbench runs engines sequentially, and
 # within a run, max_num_seqs=1 keeps rows from interleaving), so this is a single slot
 # rather than something keyed by backend instance.
+_VLLM_PROC_RID: dict = {}         # {id(LogprobsProcessor): req_id}, cleared with the run context
 _VLLM_RUN_CTX: dict = {}          # {"rows": {req_id: row_idx}, "vocab", "length", "device", "callback"}
 _VLLM_RAW_CHUNKS: list = []       # raw [chunk, vocab] tensors for whichever row is currently scoring
 _VLLM_PROMPT_PARTS: dict = {}     # req_id -> this row's assembled [length-1, vocab] tensor, once done
@@ -2955,6 +2961,14 @@ class VllmBackend:
         # JSONDecodeError on some hosts and prints a full traceback before every single
         # run. Nothing depends on it and a benchmark harness should not be phoning home.
         os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
+        # NVIDIA's CUTLASS DSL runs argparse.parse_known_args() over the *host's* sys.argv at
+        # every CuTe kernel compile, for its one option `-diagnostic` (choices all/fail/...).
+        # argparse abbreviates, so qbench's own `-d 0` reads as `-diagnostic 0`, an invalid
+        # choice, and argparse sys.exit()s from inside the compile -- in a spawned worker
+        # (which inherits this argv) or in this process mid-run, printing qbench.py's usage.
+        # Mistral-Small-4's bf16 router-GEMM warmup hit it (2026-12-15). qbench's own arguments
+        # were parsed at startup and are never read again, so they go for the process lifetime
+        sys.argv[1:] = []
         _install_vllm_prompt_logprob_hook()
 
         self.device = device
@@ -2965,6 +2979,15 @@ class VllmBackend:
         # Read every key through _Options, so open_backend does not report the whole pass-through
         # set as "ignored options" (a dict() copy bypasses its tracking)
         llm_kwargs = {k: options[k] for k in options}
+        # The logits are captured by a hook on the model runner, which runs in this process
+        # only when vLLM does (one GPU, VLLM_ENABLE_V1_MULTIPROCESSING=0). Under TP/PP the
+        # runner is in worker processes, nothing is captured, and every row scores as a
+        # uniform distribution (Mistral-Small-4 at TP=2: ppl 131436 = its vocab, 2026-12-15)
+        parallel = {k: llm_kwargs.get(k, 1) for k in ("tensor_parallel_size", "pipeline_parallel_size")}
+        if any(int(v) > 1 for v in parallel.values()):
+            raise ValueError(f"vllm engine: {parallel} -- the logit capture hook only sees a single-GPU, "
+                             f"in-process model runner; score at tensor_parallel_size 1 (CPU expert "
+                             f"offload fits a larger model on one card)")
         # Environment variables applied only while this engine is built. vLLM and
         # its plugins read a lot of behavior out of the environment at construction
         # time, and a project comparing two settings of one of those needs them to
@@ -3071,6 +3094,7 @@ class VllmBackend:
                                    sampling_params=sp, use_tqdm=False, **self.req_kwargs)
         finally:
             _VLLM_RUN_CTX.clear()
+            _VLLM_PROC_RID.clear()
             _VLLM_PROMPT_PARTS.clear()
             _VLLM_SAMPLE_PARTS.clear()
 
