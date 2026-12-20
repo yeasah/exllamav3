@@ -502,6 +502,49 @@ STATE_PACK_MARGIN = 0.9
 
 STREAM_BATCH_ABOVE = 1024       # streaming rows past which equal-length rows batch (TransformersBackend)
 STREAM_BATCH_SIZE = 64
+PROBE_LAYERS = 3              # the streaming row-cost probe measures at decoder layers 1..this
+PROBE_MAX_TOKENS = 4096        # longest streaming row-cost probe; longer rows extrapolate
+PROBE_MIN_TOKENS = 64         # shortest second probe for the streaming row-cost fit (TransformersBackend)
+
+#: head x query x key scores per eager attention call past which it runs in query chunks (_chunked_eager): 16 heads
+#: at 4096 tokens. Rows under it run the model's function untouched
+EAGER_CHUNK_SCORES = 2 ** 28
+
+
+def _chunked_eager(orig):
+    """A model's eager_attention_forward over blocks of queries: the same function on slices, so the same math
+    (every query row's softmax still sees all its keys, the model's own mask and dtype handling apply unchanged),
+    with the L x L score temporaries cut to a block. Eager is what remote code is scored with, and on a 16 GiB card
+    its unchunked transient caps rows near 10k tokens (Spark2.5 on wild, 2026-12-19). Differences are matmul
+    kernel choice only. Returns no attention weights: the full matrix is what this avoids."""
+    def forward(module, query, key, value, attention_mask = None, *args, **kwargs):
+        heads, lq, lk = query.shape[1], query.shape[2], key.shape[-2]
+        step = max(1, EAGER_CHUNK_SCORES // (heads * lk))
+        if lq <= step:
+            return orig(module, query, key, value, attention_mask, *args, **kwargs)
+        if attention_mask is not None and (attention_mask.dim() != 4 or attention_mask.shape[2] not in (1, lq)):
+            raise RuntimeError(f"chunked eager attention: unexpected mask shape {tuple(attention_mask.shape)}")
+        outs, dim = [], None
+        for i in range(0, lq, step):
+            j = min(i + step, lq)
+            mask = attention_mask[:, :, i:j] if attention_mask is not None and attention_mask.shape[2] == lq \
+                   else attention_mask
+            out = orig(module, query[:, :, i:j], key, value, mask, *args, **kwargs)[0]
+            if dim is None:
+                # [B, H, q, D] (the function's own layout) or [B, q, H, D] (transformers' transposed return)
+                n = j - i
+                dim = 2 if out.shape[2] == n and out.shape[1] != n else 1 if out.shape[1] == n and out.shape[2] != n \
+                      else None
+                if dim is None:
+                    raise RuntimeError(f"chunked eager attention: cannot tell the query dim of {tuple(out.shape)}")
+            outs.append(out)
+        return torch.cat(outs, dim = dim), None
+    forward._qbench_chunked = True
+    return forward
+
+
+class _ProbeStop(Exception):
+    """Ends the streaming row-cost probe's forward at the first decoder layer"""
 
 
 def trust_remote_code(options: dict, source: str) -> bool:
@@ -905,6 +948,7 @@ class TransformersBackend:
                     self.model = AutoModelForImageTextToText.from_pretrained(source, **load_args)
             self.model.eval()
 
+        self.eager_chunked = self._chunk_eager_attention()
         self.time_step_limit = self._apply_time_step_limit(options.get("time_step_limit"))
 
         self.settings = {
@@ -915,6 +959,9 @@ class TransformersBackend:
             "attn_implementation": f"{options.get('attn_implementation', 'eager' if self.streaming and trust_remote_code(options, source) and getattr(self.model.config, 'auto_map', None) else 'default')}"
                                    f" (model: {getattr(self.model.config, '_attn_implementation', '?')})",
         }
+        if self.eager_chunked:
+            self.settings["attention"] = f"eager in query chunks past {EAGER_CHUNK_SCORES} scores per call " \
+                                         f"({', '.join(self.eager_chunked)})"
         if self.streaming:
             self.settings["dequant"] = self.quant_desc
         else:
@@ -1904,7 +1951,8 @@ class TransformersBackend:
                     sub._parameters[pn] = torch.nn.Parameter(p.to("meta"), requires_grad = False)
 
     @torch.inference_mode()
-    def _run_streaming(self, ids: torch.Tensor, callback, noise_eps: float = None, ranges: list = None, row_ids: list = None):
+    def _stream_modules(self):
+        """(base, head, decoder layers, modules the streaming scheduler hooks)"""
         base, head = self._text_parts()
         layers = self._decoder_layers()
         embed = self.model.get_input_embeddings()
@@ -1912,7 +1960,7 @@ class TransformersBackend:
         # Hook the embedding, every decoder layer, and every other weight-carrying module found
         # by walking the base tree - recursing into containers that hold the special modules
         # (multimodal wrappers nest the text stack one level down) instead of hooking them
-        # wholesale, so per-layer streaming is preserved. The head is streamed manually below
+        # wholesale, so per-layer streaming is preserved. The head is streamed manually
         special = {id(embed)} | {id(m) for m in layers}
         def contains_special(m):
             return any(id(x) in special for x in m.modules())
@@ -1928,7 +1976,10 @@ class TransformersBackend:
                 else:
                     extra.append(child)
         walk(base)
-        hook_modules = [embed] + list(layers) + extra
+        return base, head, layers, [embed] + list(layers) + extra
+
+    def _run_streaming(self, ids: torch.Tensor, callback, noise_eps: float = None, ranges: list = None, row_ids: list = None):
+        base, head, layers, hook_modules = self._stream_modules()
 
         # Layer-major streaming: every weight is read exactly ONCE for the whole trace, and
         # every row runs unpadded at its own length. Each row's forward runs in its own
@@ -2103,37 +2154,23 @@ class TransformersBackend:
     def _stream_groups(self, ids: torch.Tensor, ranges: list = None):
         """Row index groups whose total length fits the streaming token budget."""
         lens = [r[1] for r in ranges] if ranges is not None else [ids.shape[1]] * ids.shape[0]
-        self._check_eager_rows(max(lens))
         budget = self.stream_tokens
         if budget is None:
-            cfg = self.model.config
-            tcfg = cfg if getattr(cfg, "hidden_size", None) else cfg.get_text_config()
-            hidden = tcfg.hidden_size
-            # transformers >= 5.15 keeps per-layer attributes in per_layer_config and raises a
-            # RuntimeError (not AttributeError, so getattr's default does not catch it) on the
-            # global read; gemma-4 mixes 256 and 512. Buffer sizing takes the largest
-            # (docs/format-and-loading.md, "transformers 5.15: heterogeneous configs")
-            layers = getattr(tcfg, "per_layer_config", None)
-            if layers:
-                head_dim = max((getattr(lc, "head_dim", None) or 0) for lc in layers) or hidden // tcfg.num_attention_heads
-            else:
-                head_dim = getattr(tcfg, "head_dim", None) or hidden // tcfg.num_attention_heads
+            # Free memory first: the probe's frees stay reserved by the caching allocator
             free = torch.cuda.mem_get_info(self.device)[0]
-            # A waiting row holds two hidden states (the layer input, and the embedding output
-            # the base forward keeps as a local for the whole pass) and the rope cos/sin, which
-            # do not scale with width: measured on Qwen3-0.6B (hidden 1024, head_dim 128) by
-            # allocation site, exactly 2 x 2048 B per token plus bf16 cos/sin at 512. Counted
-            # here at fp32 for models that keep them so. 60% of free memory, the rest for the
-            # materialized module and the active row's transients
-            per_token = 2 * hidden * torch.finfo(self.dtype).bits // 8 + 2 * head_dim * 4
-            # Sliding-window attention makes transformers materialize each row's mask, [1, 1, L, L]
-            # bool, at the start of the forward, and a suspended row keeps it for the whole pass;
-            # a plain causal mask is skipped (is_causal). On gemma-4's swe slice that term, absent
-            # here, was 45 GB of a 47 GB card (2026-10-23). 2 bytes: the held mask plus the
-            # transient while it is built
-            mask_bytes = 2 if self._sliding_attention(tcfg) else 0
-            cost = lambda l: l * per_token + mask_bytes * l * l
-            limit = 0.6 * free
+            cost, transient = self._row_cost(ids, lens)
+            longest = max(lens)
+            if cost(longest) + transient(longest) > 0.9 * free:
+                hint = ("; eager is the default for remote code: if the model's code builds its own causal mask, set "
+                        "`attn_implementation: sdpa` in the spec's options (quant.py: --remote-code-attn sdpa)"
+                        if getattr(self.model.config, "_attn_implementation", None) == "eager" and not self.eager_chunked
+                        else "")
+                raise RuntimeError(
+                    f"Streaming a {longest}-token row needs {(cost(longest) + transient(longest)) / 2**30:.1f} GiB "
+                    f"(probed, extrapolated), with {free / 2**30:.1f} GiB free{hint}")
+            # Up to 60% of free memory for the waiting rows, less if the longest row's transient needs more of the
+            # rest (the materialized module is in the transient too)
+            limit = min(0.6 * free, 0.9 * free - transient(longest))
         else:
             cost = lambda l: l
             limit = budget
@@ -2146,41 +2183,116 @@ class TransformersBackend:
             groups.append(cur)
         return groups
 
-    def _check_eager_rows(self, max_len: int):
-        """Refuse up front a slice whose longest row eager attention cannot score: the active row's
-        per-head L x L scores, bf16 plus the fp32 softmax and its cast back, are a transient no
-        grouping can shrink. LFM3's swe rows (~16k tokens) needed ~34 GiB of a 16 GiB card and
-        OOMed mid-pass (2026-12-15)."""
-        if getattr(self.model.config, "_attn_implementation", None) != "eager":
-            return
+    @torch.inference_mode()
+    def _row_cost(self, ids: torch.Tensor, lens: list):
+        """(held, transient): device bytes a suspended row holds, and the active row's peak over that plus the
+        materialized module, each as a function of the row's length.
+
+        A row waits at a decoder layer's pre-hook holding whatever the model's forward keeps alive by then
+        (embedding output, residual, rope tables, masks), which is up to the model's code: the hand-measured
+        formula this replaced (two hidden states, one cos/sin pair and a sliding mask, from Qwen3-0.6B) missed
+        Spark2.5's fp32 residual and per-layer-type rope tables, ~1.5x, and OOMed (2026-12-19). Its eager-attention
+        check (8 B per head x L^2) likewise missed Spark's two extra full-size temporaries (~11 B). So measure:
+        run a row under the streaming hooks through decoder layers 0..PROBE_LAYERS-1, read what is allocated at
+        the pre-hooks of layers 1..PROBE_LAYERS (the most of them; not layer 0, where the residual is still the
+        embedding output itself and the next layer's output is a second tensor), and the peak over the whole
+        forward. Two lengths, at most PROBE_MAX_TOKENS (probing at the longest row's full length is itself what
+        OOMs), fit held = a*L + b*L^2 (b: the masks) and the transient, conservative at both probe points: in the
+        layers c + d*min(L^2, chunk cap), before them (the embedding table) e + f*L, the larger: query-chunked eager attention (_chunked_eager) stops the score temporaries growing
+        past EAGER_CHUNK_SCORES."""
+        base, _, layers, hook_modules = self._stream_modules()
+        watch = {id(m): i for i, m in enumerate(layers[1:PROBE_LAYERS + 1], 1)}
+        last = layers[min(PROBE_LAYERS, len(layers) - 1)]
+        first = layers[0]
+        r = max(range(len(lens)), key = lambda i: lens[i])
+        clear_workspaces = getattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: None)
+        emb = self.model.get_input_embeddings()
+        embed_width = getattr(emb, "embedding_dim", None) or emb.weight.shape[-1]
+
+        def probe(l):
+            held = {}
+            def pre(module, args):
+                if module is first:
+                    # The two phases' peaks apart: before the layers it is the embedding table (constant), in
+                    # them the attention scores (L^2), and one fit across the change undercounts the L^2 term
+                    held["pre_peak"] = torch.cuda.max_memory_allocated(self.device) - start
+                    torch.cuda.reset_peak_memory_stats(self.device)
+                if id(module) in watch:
+                    clear_workspaces()      # as a suspended row does when its turn ends
+                    held["bytes"] = max(held.get("bytes", 0), torch.cuda.memory_allocated(self.device) - start)
+                if module is last:
+                    raise _ProbeStop
+                self._materialize(module)
+            def post(module, args, output):
+                self._dematerialize(module)
+            hooks = []
+            for m in hook_modules:
+                hooks += [m.register_forward_pre_hook(pre), m.register_forward_hook(post)]
+            # Both readings with no cuBLAS workspace: this thread's can be left over from a previous
+            # backend's head (32 MiB), and clearing it only at the hook read 0 bytes per token for
+            # the noise-floor pass after the reference pass (2026-12-19)
+            clear_workspaces()
+            start = torch.cuda.memory_allocated(self.device)
+            torch.cuda.reset_peak_memory_stats(self.device)
+            try:
+                with torch.cuda.device(self.device):
+                    base(input_ids = ids[r:r + 1, :l].to(self.device), use_cache = False)
+            except _ProbeStop:
+                pass
+            finally:
+                for h in hooks:
+                    h.remove()
+                for m in hook_modules:
+                    self._dematerialize(m)
+            if "bytes" not in held:
+                raise RuntimeError(f"streaming row-cost probe: the forward never reached decoder layer 1 "
+                                   f"({self.prefix.get(id(layers[1]), '?')})")
+            # A suspended row holds at least its embedding output: less means the reading caught
+            # something else's allocations or frees, and grouping on it would OOM
+            floor = l * embed_width * torch.finfo(self.dtype).bits // 8
+            if held["bytes"] < floor:
+                raise RuntimeError(f"streaming row-cost probe: a {l}-token row measured {held['bytes']} bytes, under "
+                                   f"its embedding output alone ({floor}); the reading is not this row's")
+            layer_peak = torch.cuda.max_memory_allocated(self.device) - start
+            return held["bytes"], max(0, held["pre_peak"] - held["bytes"]), max(0, layer_peak - held["bytes"])
+
         cfg = self.model.config
         tcfg = cfg if getattr(cfg, "hidden_size", None) else cfg.get_text_config()
-        layers = getattr(tcfg, "per_layer_config", None)
-        heads = max((getattr(lc, "num_attention_heads", None) or 0) for lc in layers) if layers else 0
-        heads = heads or tcfg.num_attention_heads
-        need = heads * max_len * max_len * (2 * torch.finfo(self.dtype).bits // 8 + 4)
-        free = torch.cuda.mem_get_info(self.device)[0]
-        if need > free:
-            raise RuntimeError(
-                f"Eager attention on a {max_len}-token row needs {need / 2**30:.1f} GiB for its attention scores "
-                f"alone, with {free / 2**30:.1f} GiB free. Eager is the default for remote code; if the model's code "
-                f"builds its own causal mask, set `attn_implementation: sdpa` in the spec's options (quant.py: "
-                f"--remote-code-attn sdpa)")
+        per_layer = getattr(tcfg, "per_layer_config", None)
+        heads = (max((getattr(lc, "num_attention_heads", None) or 0) for lc in per_layer) if per_layer else 0) \
+                or tcfg.num_attention_heads
+        cap = EAGER_CHUNK_SCORES / heads if self.eager_chunked else float("inf")
+        sq = lambda l: min(l * l, cap)
 
-    @staticmethod
-    def _sliding_attention(tcfg) -> bool:
-        """Does any layer use sliding-window attention? Read defensively: on transformers >= 5.15 a
-        per-layer attribute raises a RuntimeError on the global read."""
-        for name in ("layer_types", "sliding_window"):
-            try:
-                v = getattr(tcfg, name, None)
-            except RuntimeError:
-                v = None
-            if name == "layer_types" and v and any("sliding" in str(t) for t in v):
-                return True
-            if name == "sliding_window" and v:
-                return True
-        return any(getattr(lc, "sliding_window", None) for lc in (getattr(tcfg, "per_layer_config", None) or []))
+        l2 = min(lens[r], PROBE_MAX_TOKENS)
+        l1 = l2 // 2
+        m2, e2, t2 = probe(l2)
+        if l1 < PROBE_MIN_TOKENS:
+            # Too short to separate the terms, and too short for the L^2 ones to matter
+            a, b, c, d, e, f = m2 / l2, 0.0, t2, 0.0, e2, 0.0
+            at = f"{l2}"
+        else:
+            m1, e1, t1 = probe(l1)
+            # Before the layers: e + f*L, at least both probe points
+            f = max(0.0, (e2 - e1) / (l2 - l1))
+            e = max(e1 - f * l1, e2 - f * l2, 0.0)
+            b = (m2 / l2 - m1 / l1) / (l2 - l1)
+            a = m2 / l2 - b * l2
+            if b < 0:
+                a, b = max(m1 / l1, m2 / l2), 0.0
+            elif a < 0:
+                a, b = 0.0, max(m1 / l1 ** 2, m2 / l2 ** 2)
+            d = (t2 - t1) / (sq(l2) - sq(l1)) if sq(l2) > sq(l1) else 0.0
+            c = t1 - d * sq(l1)
+            if d < 0:
+                c, d = max(t1, t2), 0.0
+            elif c < 0:
+                c, d = 0.0, max(t1 / sq(l1), t2 / sq(l2))
+            at = f"{l1} and {l2}"
+        print(f" -- streaming: a suspended row holds {a / 1024:.1f} KiB/token + {b:.2f} B/token^2; the active row "
+              f"{c / 2**30:.2f} GiB + {d:.1f} B/token^2{' (chunked)' if self.eager_chunked else ''} more in the layers, "
+              f"{e / 2**30:.2f} GiB + {f / 1024:.1f} KiB/token before them (probed at {at})")
+        return (lambda l: a * l + b * l * l), (lambda l: max(c + d * sq(l), e + f * l))
 
     def run(self, ids: torch.Tensor, callback, noise_eps: float = None, ranges: list = None):
         if self.streaming:
@@ -2206,6 +2318,23 @@ class TransformersBackend:
         finally:
             for h in hooks:
                 h.remove()
+
+    def _chunk_eager_attention(self):
+        """Under eager attention, wrap each modeling module's eager_attention_forward in _chunked_eager: the
+        modules defining this model's classes look it up as a global at call time, whether they dispatch through
+        ALL_ATTENTION_FUNCTIONS for other backends or call it directly (Spark2.5). Returns the modules wrapped."""
+        if getattr(self.model.config, "_attn_implementation", None) != "eager":
+            return []
+        wrapped = []
+        for name in sorted({type(m).__module__ for m in self.model.modules()}):
+            mod = sys.modules.get(name)
+            f = getattr(mod, "eager_attention_forward", None)
+            if not callable(f):
+                continue
+            if not getattr(f, "_qbench_chunked", False):
+                mod.eager_attention_forward = _chunked_eager(f)
+            wrapped.append(name.rsplit(".", 1)[-1])
+        return wrapped
 
     def close(self):
         del self.model
